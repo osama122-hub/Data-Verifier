@@ -3,6 +3,7 @@ import time
 import random
 import requests
 import pandas as pd
+import dns.resolver
 from bs4 import BeautifulSoup
 from urllib.parse import urlparse
 from ddgs import DDGS
@@ -34,21 +35,17 @@ JUNK_DOMAINS = (
     "whitepages.com", "chamberofcommerce.com", "bizapedia.com", "nextdoor.com"
 )
 
+GENERIC_EMAIL_PREFIXES = ("info@", "contact@", "support@", "admin@", "hello@", "sales@", "office@", "team@", "service@")
+MX_CACHE = {}
+
 
 def auto_detect_columns(df: pd.DataFrame) -> dict:
-    """Automatically maps any CSV's headers to standard enrichment fields."""
+    """Automatically maps any CSV's headers across A-Z industries."""
     cols = list(df.columns)
     mapping = {
-        "business": None,
-        "website": None,
-        "phone": None,
-        "email": None,
-        "location": None,
-        "industry": None,
-        "facebook": None,
-        "instagram": None,
-        "linkedin": None,
-        "owner": None,
+        "business": None, "website": None, "phone": None, "email": None,
+        "location": None, "industry": None, "facebook": None,
+        "instagram": None, "linkedin": None, "owner": None,
     }
 
     for col in cols:
@@ -76,7 +73,6 @@ def auto_detect_columns(df: pd.DataFrame) -> dict:
         elif not mapping["owner"] and any(k in c for k in ["owner", "founder", "ceo", "decision", "principal", "director"]):
             mapping["owner"] = col
 
-    # Fallback: if no business column matched, use the very first text column
     if not mapping["business"] and cols:
         mapping["business"] = cols[0]
 
@@ -87,7 +83,7 @@ def clean_val(val) -> str:
     if val is None or pd.isna(val):
         return ""
     s = str(val).strip()
-    return "" if s.lower() in ("nan", "none", "null", "n/a", "-", "no website") else s
+    return "" if s.lower() in ("nan", "none", "null", "n/a", "-", "no website", "no website found") else s
 
 
 def clean_url(url: str) -> str:
@@ -97,6 +93,102 @@ def clean_url(url: str) -> str:
     if not url.startswith("http"):
         url = "https://" + url
     return url.split("?")[0].rstrip("/")
+
+
+def normalize_phone_digits(phone: str) -> str:
+    digits = re.sub(r"\D", "", clean_val(phone))
+    return digits[-10:] if len(digits) >= 10 else digits
+
+
+def get_root_domain(url: str) -> str:
+    u = clean_url(url)
+    if not u:
+        return ""
+    netloc = urlparse(u).netloc.lower()
+    return netloc[4:] if netloc.startswith("www.") else netloc
+
+
+def deduplicate_dataframe(df: pd.DataFrame, biz_col: str, web_col: str, phone_col: str) -> tuple:
+    """Removes duplicate businesses by root domain, normalized phone, and cleaned business name."""
+    before = len(df)
+    work = df.copy()
+
+    work["_dedup_biz"] = work[biz_col].fillna("").astype(str).str.lower().str.replace(r"[^a-z0-9]", "", regex=True)
+    work["_dedup_dom"] = work[web_col].apply(get_root_domain) if web_col != "(None)" else ""
+    work["_dedup_ph"] = work[phone_col].apply(normalize_phone_digits) if phone_col != "(None)" else ""
+
+    # Deduplicate non-empty domains first
+    has_dom = work[work["_dedup_dom"] != ""].drop_duplicates(subset=["_dedup_dom"], keep="first")
+    no_dom = work[work["_dedup_dom"] == ""]
+    work = pd.concat([has_dom, no_dom]).sort_index()
+
+    # Deduplicate non-empty phones next
+    has_ph = work[work["_dedup_ph"] != ""].drop_duplicates(subset=["_dedup_ph"], keep="first")
+    no_ph = work[work["_dedup_ph"] == ""]
+    work = pd.concat([has_ph, no_ph]).sort_index()
+
+    # Deduplicate exact normalized business names
+    work = work.drop_duplicates(subset=["_dedup_biz"], keep="first")
+    work = work.drop(columns=["_dedup_biz", "_dedup_dom", "_dedup_ph"])
+
+    removed = before - len(work)
+    return work, removed
+
+
+def verify_email_mx(email: str) -> str:
+    """Checks DNS MX records to verify if an email's domain can receive mail."""
+    email = clean_val(email).lower()
+    if not email or "@" not in email:
+        return "No Email"
+
+    domain = email.split("@")[-1]
+    if domain not in MX_CACHE:
+        try:
+            records = dns.resolver.resolve(domain, "MX", lifetime=4)
+            MX_CACHE[domain] = len(records) > 0
+        except Exception:
+            MX_CACHE[domain] = False
+
+    if not MX_CACHE[domain]:
+        return "Invalid / Dead Mail Domain"
+
+    if any(email.startswith(p) for p in GENERIC_EMAIL_PREFIXES):
+        return "Valid MX (Generic Role)"
+    return "Valid MX (Direct / Named)"
+
+
+def score_match_confidence(biz_name: str, location: str, phone: str, domain: str, title: str, snippet: str) -> tuple:
+    """Scores how reliably a search result belongs to the target business and checks activity."""
+    blob = f"{title} {snippet}".lower()
+    score = 0
+
+    biz_tokens = [w for w in re.sub(r"[^a-z0-9\s]", "", biz_name.lower()).split() if len(w) > 2]
+    if biz_tokens and all(t in blob for t in biz_tokens[:2]):
+        score += 2
+    elif biz_tokens and any(t in blob for t in biz_tokens):
+        score += 1
+
+    if location:
+        loc_tokens = [w for w in re.sub(r"[^a-z0-9\s]", "", location.lower()).split() if len(w) > 2]
+        if any(t in blob for t in loc_tokens):
+            score += 2
+
+    ph_digits = normalize_phone_digits(phone)
+    if ph_digits and ph_digits[-7:] in re.sub(r"\D", "", blob):
+        score += 3
+
+    if domain and domain in blob:
+        score += 3
+
+    # Check activity cues in snippet
+    active_cues = ("followers", "posts", "photos", "reviews", "2024", "2025", "2026", "hours", "open", "likes")
+    activity = "Active Social" if any(c in blob for c in active_cues) else "Unverified Activity"
+
+    if score >= 4:
+        return "High", activity
+    elif score >= 2:
+        return "Medium", activity
+    return "Low", activity
 
 
 def is_valid_social(url: str, platform: str) -> bool:
@@ -112,7 +204,7 @@ def is_valid_social(url: str, platform: str) -> bool:
 def ddg_search(query: str, max_results: int = 5) -> list:
     for attempt in range(2):
         try:
-            time.sleep(random.uniform(0.25, 0.6))
+            time.sleep(random.uniform(0.25, 0.55))
             with DDGS() as ddgs:
                 return list(ddgs.text(query, max_results=max_results))
         except Exception:
@@ -147,7 +239,6 @@ def verify_and_crawl_site(url: str) -> dict:
         parsed = urlparse(resp.url)
         base = f"{parsed.scheme}://{parsed.netloc}"
 
-        # Crawl common contact/about/leadership paths
         for path in ["/contact", "/contact-us", "/about", "/about-us", "/team", "/our-team"]:
             try:
                 sub = requests.get(base + path, headers=HEADERS, timeout=4, allow_redirects=True)
@@ -160,96 +251,3 @@ def verify_and_crawl_site(url: str) -> dict:
 
         search_blob = " ".join(all_hrefs) + " " + combined_html
         for key, pattern in SOCIAL_PATTERNS.items():
-            for match in pattern.findall(search_blob):
-                cleaned = clean_url(match)
-                if is_valid_social(cleaned, key):
-                    res["socials"][key] = cleaned
-                    break
-
-        visible_text = BeautifulSoup(combined_html, "html.parser").get_text(" ", strip=True)
-        phones = list(dict.fromkeys(PHONE_REGEX.findall(visible_text)))
-        emails = [
-            e for e in dict.fromkeys(EMAIL_REGEX.findall(visible_text))
-            if not any(x in e.lower() for x in ["example.com", "sentry.io", "wixpress.com", ".png", ".jpg"])
-        ]
-        res["phones"] = phones[:2]
-        res["emails"] = emails[:2]
-
-    except Exception:
-        res["status"] = "No Website (Unreachable)"
-
-    return res
-
-
-def discover_missing_website(biz_name: str, location: str, industry: str) -> str:
-    """Attempts to find an official website if missing or dead in the CSV."""
-    query = f'"{biz_name}" {location} {industry}'.strip()
-    results = ddg_search(query, max_results=5)
-    for r in results:
-        href = r.get("href", "")
-        low = href.lower()
-        if any(d in low for d in JUNK_DOMAINS) or any(s in low for s in ["facebook.com", "instagram.com", "linkedin.com"]):
-            continue
-        parsed = urlparse(href)
-        if parsed.netloc:
-            return f"{parsed.scheme}://{parsed.netloc}"
-    return ""
-
-
-def enrich_single_row(row_data: dict) -> dict:
-    """Runs full verification, deep social hunt, and owner research on a single business."""
-    biz = clean_val(row_data.get("business"))
-    loc = clean_val(row_data.get("location"))
-    ind = clean_val(row_data.get("industry"))
-    raw_web = clean_url(row_data.get("website"))
-    phone = clean_val(row_data.get("phone"))
-    email = clean_val(row_data.get("email"))
-    owner_name = clean_val(row_data.get("owner"))
-
-    socials = {
-        "facebook": clean_url(row_data.get("facebook")),
-        "instagram": clean_url(row_data.get("instagram")),
-        "linkedin_company": clean_url(row_data.get("linkedin")),
-        "linkedin_personal": "",
-    }
-
-    verified_sources = []
-
-    if not biz:
-        return {
-            "Website_Status": "Skipped (Missing Business Name)",
-            "Verified_Website": "No Website",
-            "Verified_Phone": phone,
-            "Verified_Email": email,
-            "Company_Facebook": socials["facebook"],
-            "Company_Instagram": socials["instagram"],
-            "Company_LinkedIn": socials["linkedin_company"],
-            "Owner_Name": owner_name,
-            "Owner_Role": "",
-            "Owner_LinkedIn": "",
-            "Owner_Instagram": "",
-            "Owner_Facebook": "",
-            "Owner_Direct_Contact": "",
-            "Social_Coverage": "0/3",
-            "Verified_Sources": "",
-        }
-
-    # --- STEP 1: WEBSITE VERIFICATION & DEEP CRAWL ---
-    web_audit = verify_and_crawl_site(raw_web)
-
-    # If website was missing or broken, run a discovery search to verify if they truly have no site
-    if web_audit["status"] != "Verified Live":
-        discovered_url = discover_missing_website(biz, loc, ind)
-        if discovered_url:
-            web_audit = verify_and_crawl_site(discovered_url)
-
-    if web_audit["status"] == "Verified Live":
-        final_website = web_audit["live_url"]
-        website_status = "Verified Live Website"
-        verified_sources.append(f"Website: {final_website}")
-
-        for k, v in web_audit["socials"].items():
-            if not socials.get(k) and v:
-                socials[k] = v
-                verified_sources.append(f"{k} (from site)")
-
