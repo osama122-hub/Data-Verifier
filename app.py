@@ -20,8 +20,16 @@ with st.sidebar:
     st.header("⚙️ Verification Settings")
     workers = st.slider("Parallel Research Workers", min_value=2, max_value=12, value=6)
     row_limit = st.number_input("Max Rows to Process (0 = All)", min_value=0, max_value=50000, value=0, step=50)
-    enable_dedup = st.checkbox("Auto-Deduplicate Before Research", value=True, help="Removes duplicate businesses by domain, phone, and name so you never research the same company twice.")
-    resume_mode = st.checkbox("Resume Mode (Skip Already Verified Rows)", value=True, help="If uploading a partially enriched CSV, skips rows that already have Verified_Sources.")
+    enable_dedup = st.checkbox(
+        "Auto-Deduplicate Before Research",
+        value=True,
+        help="Removes duplicate businesses by domain, phone, and name so you never research the same company twice.",
+    )
+    resume_mode = st.checkbox(
+        "Resume Mode (Skip Already Verified Rows)",
+        value=True,
+        help="If uploading a partially enriched CSV, skips rows that already have Verified_Sources.",
+    )
 
     st.divider()
     st.markdown("**Included Upgrades:**")
@@ -91,7 +99,7 @@ if uploaded_file is not None:
             done_mask = work_df["Verified_Sources"].notna() & (work_df["Verified_Sources"].astype(str).str.len() > 3)
             already_done_indices = set(work_df[done_mask].index)
 
-        tasks =
+        tasks = []
         for idx, row in work_df.iterrows():
             if idx in already_done_indices:
                 continue
@@ -117,7 +125,10 @@ if uploaded_file is not None:
             st.session_state["enriched_csv_df"] = work_df
         else:
             if already_done_indices:
-                st.caption(f"♻️ Resume Mode active: Skipped **{len(already_done_indices):,}** already-verified rows. Processing remaining **{total_tasks:,}** rows...")
+                st.caption(
+                    f"♻️ Resume Mode active: Skipped **{len(already_done_indices):,}** already-verified rows. "
+                    f"Processing remaining **{total_tasks:,}** rows..."
+                )
 
             enriched_results = {}
             completed = 0
@@ -140,7 +151,6 @@ if uploaded_file is not None:
                     # Save live checkpoint every 25 rows
                     if completed % 25 == 0 or completed == total_tasks:
                         partial_enrich = pd.DataFrame.from_dict(enriched_results, orient="index")
-                        # Drop overlapping enrichment columns before joining
                         base_clean = work_df.drop(columns=[c for c in partial_enrich.columns if c in work_df.columns], errors="ignore")
                         merged_live = base_clean.join(partial_enrich)
                         st.session_state["enriched_csv_df"] = merged_live
@@ -180,3 +190,5 @@ if uploaded_file is not None:
             st.dataframe(res_df, use_container_width=True)
 
         with tab_t1:
+            st.dataframe(res_df[res_df["Lead_Priority"].astype(str).str.contains("Tier 1")], use_container_width=True)
+
