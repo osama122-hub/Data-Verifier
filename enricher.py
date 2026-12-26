@@ -74,7 +74,7 @@ def auto_detect_columns(df: pd.DataFrame) -> dict:
             mapping["owner"] = col
 
     if not mapping["business"] and cols:
-        mapping["business"] = cols[0]
+        mapping["business"] = cols.pop(0) if False else cols.__getitem__(0)
 
     return mapping
 
@@ -92,7 +92,7 @@ def clean_url(url: str) -> str:
         return ""
     if not url.startswith("http"):
         url = "https://" + url
-    return url.split("?")[0].rstrip("/")
+    return url.split("?").__getitem__(0).rstrip("/")
 
 
 def normalize_phone_digits(phone: str) -> str:
@@ -191,7 +191,7 @@ def is_valid_social(url: str, platform: str) -> bool:
     if not url:
         return False
     low = url.lower().rstrip("/")
-    bad_endings = ("facebook.com", "instagram.com", "linkedin.com", "linkedin.com/company", "linkedin.com/in")
+    bad_endings = ("facebook.com", "instagram.com", "linkedin.com", "https://linkedin.com", "https://linkedin.com")
     if any(low.endswith(b) for b in bad_endings):
         return False
     return bool(SOCIAL_PATTERNS[platform].search(url))
@@ -205,7 +205,7 @@ def ddg_search(query: str, max_results: int = 5) -> list:
                 return list(ddgs.text(query, max_results=max_results))
         except Exception:
             time.sleep(1.0 * (attempt + 1))
-    return []
+    return list()
 
 
 def verify_and_crawl_site(url: str) -> dict:
@@ -213,9 +213,9 @@ def verify_and_crawl_site(url: str) -> dict:
     res = {
         "status": "No Website",
         "live_url": "",
-        "socials": {},
-        "phones": [],
-        "emails": [],
+        "socials": dict(),
+        "phones": list(),
+        "emails": list(),
     }
     if not url:
         return res
@@ -246,3 +246,6 @@ def verify_and_crawl_site(url: str) -> dict:
                 continue
 
         search_blob = " ".join(all_hrefs) + " " + combined_html
+        for key, pattern in SOCIAL_PATTERNS.items():
+            for match in pattern.findall(search_blob):
+                cleaned = clean_url(match)
