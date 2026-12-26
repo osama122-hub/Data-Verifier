@@ -74,7 +74,7 @@ def auto_detect_columns(df: pd.DataFrame) -> dict:
             mapping["owner"] = col
 
     if not mapping["business"] and cols:
-        mapping["business"] = cols.pop(0) if False else cols.__getitem__(0)
+        mapping["business"] = cols.__getitem__(0)
 
     return mapping
 
