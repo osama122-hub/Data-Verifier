@@ -117,17 +117,14 @@ def deduplicate_dataframe(df: pd.DataFrame, biz_col: str, web_col: str, phone_co
     work["_dedup_dom"] = work[web_col].apply(get_root_domain) if web_col != "(None)" else ""
     work["_dedup_ph"] = work[phone_col].apply(normalize_phone_digits) if phone_col != "(None)" else ""
 
-    # Deduplicate non-empty domains first
     has_dom = work[work["_dedup_dom"] != ""].drop_duplicates(subset=["_dedup_dom"], keep="first")
     no_dom = work[work["_dedup_dom"] == ""]
     work = pd.concat([has_dom, no_dom]).sort_index()
 
-    # Deduplicate non-empty phones next
     has_ph = work[work["_dedup_ph"] != ""].drop_duplicates(subset=["_dedup_ph"], keep="first")
     no_ph = work[work["_dedup_ph"] == ""]
     work = pd.concat([has_ph, no_ph]).sort_index()
 
-    # Deduplicate exact normalized business names
     work = work.drop_duplicates(subset=["_dedup_biz"], keep="first")
     work = work.drop(columns=["_dedup_biz", "_dedup_dom", "_dedup_ph"])
 
@@ -180,7 +177,6 @@ def score_match_confidence(biz_name: str, location: str, phone: str, domain: str
     if domain and domain in blob:
         score += 3
 
-    # Check activity cues in snippet
     active_cues = ("followers", "posts", "photos", "reviews", "2024", "2025", "2026", "hours", "open", "likes")
     activity = "Active Social" if any(c in blob for c in active_cues) else "Unverified Activity"
 
@@ -195,7 +191,7 @@ def is_valid_social(url: str, platform: str) -> bool:
     if not url:
         return False
     low = url.lower().rstrip("/")
-    bad_endings = ("facebook.com", "instagram.com", "linkedin.com", "https://linkedin.com", "https://linkedin.com")
+    bad_endings = ("facebook.com", "instagram.com", "linkedin.com", "linkedin.com/company", "linkedin.com/in")
     if any(low.endswith(b) for b in bad_endings):
         return False
     return bool(SOCIAL_PATTERNS[platform].search(url))
@@ -250,4 +246,3 @@ def verify_and_crawl_site(url: str) -> dict:
                 continue
 
         search_blob = " ".join(all_hrefs) + " " + combined_html
-        for key, pattern in SOCIAL_PATTERNS.items():
