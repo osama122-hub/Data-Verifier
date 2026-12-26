@@ -1,36 +1,39 @@
 import streamlit as st
 import pandas as pd
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from enricher import auto_detect_columns, enrich_single_row
+from enricher import auto_detect_columns, deduplicate_dataframe, enrich_single_row
 
 st.set_page_config(
-    page_title="CSV Deep Enrichment & Verification Portal",
+    page_title="CSV Deep Verification & Enrichment Portal",
     page_icon="🔍",
     layout="wide",
 )
 
 st.title("🔍 CSV Deep Verification & Social Enrichment Portal")
 st.caption(
-    "Upload any business CSV from any industry (A–Z). Automatically verifies websites, flags businesses with No Website, "
-    "hunts down missing Facebook, Instagram & LinkedIn profiles, finds business owners + direct contacts, and logs verified source URLs."
+    "Universal A–Z Industry Verifier: Deduplicates raw CSVs, verifies live websites (or tags No Website), "
+    "scores social match confidence, checks email MX records, finds business owners + direct contacts, and supports crash-proof checkpoint resumes."
 )
 
-# --- SIDEBAR SETTINGS ---
+# --- SIDEBAR CONTROLS ---
 with st.sidebar:
-    st.header("⚙️ Enrichment Engine Settings")
-    workers = st.slider("Parallel Research Workers", min_value=2, max_value=12, value=6, help="Higher = faster, lower = fewer search rate limits.")
-    row_limit = st.number_input("Max Rows to Process (0 = All Rows)", min_value=0, max_value=50000, value=0, step=50)
+    st.header("⚙️ Verification Settings")
+    workers = st.slider("Parallel Research Workers", min_value=2, max_value=12, value=6)
+    row_limit = st.number_input("Max Rows to Process (0 = All)", min_value=0, max_value=50000, value=0, step=50)
+    enable_dedup = st.checkbox("Auto-Deduplicate Before Research", value=True, help="Removes duplicate businesses by domain, phone, and name so you never research the same company twice.")
+    resume_mode = st.checkbox("Resume Mode (Skip Already Verified Rows)", value=True, help="If uploading a partially enriched CSV, skips rows that already have Verified_Sources.")
+
     st.divider()
-    st.markdown("**What this portal verifies:**")
+    st.markdown("**Included Upgrades:**")
     st.markdown(
-        "- ✅ Live Website check (or tags **No Website**)\n"
-        "- ✅ Company Facebook, Instagram & LinkedIn\n"
-        "- ✅ Business Owner / Founder personal profiles\n"
-        "- ✅ Owner direct contact & verified company phone\n"
-        "- ✅ Exact **Verified Source URLs** for audit"
+        "- 🛡️ **Confidence Scoring** (High / Med / Low)\n"
+        "- 📧 **MX Email Verification** (Live mail server check)\n"
+        "- 🔥 **Tier 1–4 Lead Priority** tagging\n"
+        "- 💾 **Live Checkpoint Downloads** every 25 rows\n"
+        "- ♻️ **Auto-Deduplication** & **Resume Mode**"
     )
 
-# --- FILE UPLOADER ---
+# --- CSV UPLOADER ---
 uploaded_file = st.file_uploader("Upload Your Extracted Business CSV (Any Industry A–Z)", type=["csv"])
 
 if uploaded_file is not None:
@@ -40,9 +43,6 @@ if uploaded_file is not None:
         uploaded_file.seek(0)
         raw_df = pd.read_csv(uploaded_file, encoding="latin1")
 
-    st.success(f"Loaded **{len(raw_df):,} rows** and **{len(raw_df.columns)} columns**.")
-
-    # Auto-detect columns for any CSV format
     detected = auto_detect_columns(raw_df)
     col_options = ["(None)"] + list(raw_df.columns)
 
@@ -62,20 +62,39 @@ if uploaded_file is not None:
         owner_col = c10.selectbox("Existing Owner", col_options, index=col_options.index(detected["owner"]) if detected["owner"] in col_options else 0)
 
     if biz_col == "(None)":
-        st.error("Please select the **Business Name** column above to begin enrichment.")
+        st.error("Please select the **Business Name** column above to begin.")
         st.stop()
 
-    target_df = raw_df.head(row_limit).copy() if row_limit > 0 else raw_df.copy()
+    # Apply pre-scan deduplication
+    work_df = raw_df.copy()
+    removed_dups = 0
+    if enable_dedup:
+        work_df, removed_dups = deduplicate_dataframe(work_df, biz_col, web_col, phone_col)
 
-    if st.button("🚀 Start Deep Verification & Social Enrichment", type="primary", use_container_width=True):
-        total = len(target_df)
+    if row_limit > 0:
+        work_df = work_df.head(row_limit).copy()
+
+    info_msg = f"Ready: **{len(work_df):,} unique businesses** loaded."
+    if removed_dups > 0:
+        info_msg += f" *(Removed **{removed_dups:,}** duplicate rows automatically)*"
+    st.info(info_msg)
+
+    if st.button("🚀 Start Deep Verification & Enrichment", type="primary", use_container_width=True):
         progress_bar = st.progress(0)
         status_text = st.empty()
+        checkpoint_box = st.empty()
         table_placeholder = st.empty()
 
-        # Build standardized task payloads
-        tasks = []
-        for idx, row in target_df.iterrows():
+        # Check for Resume Mode (rows that already have Verified_Sources)
+        already_done_indices = set()
+        if resume_mode and "Verified_Sources" in work_df.columns:
+            done_mask = work_df["Verified_Sources"].notna() & (work_df["Verified_Sources"].astype(str).str.len() > 3)
+            already_done_indices = set(work_df[done_mask].index)
+
+        tasks =
+        for idx, row in work_df.iterrows():
+            if idx in already_done_indices:
+                continue
             tasks.append((
                 idx,
                 {
@@ -92,78 +111,72 @@ if uploaded_file is not None:
                 },
             ))
 
-        enriched_results = {}
-        completed = 0
+        total_tasks = len(tasks)
+        if total_tasks == 0:
+            st.success("All rows in this CSV are already verified! Uncheck **Resume Mode** in the sidebar to re-verify.")
+            st.session_state["enriched_csv_df"] = work_df
+        else:
+            if already_done_indices:
+                st.caption(f"♻️ Resume Mode active: Skipped **{len(already_done_indices):,}** already-verified rows. Processing remaining **{total_tasks:,}** rows...")
 
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            future_map = {executor.submit(enrich_single_row, payload): idx for idx, payload in tasks}
+            enriched_results = {}
+            completed = 0
 
-            for future in as_completed(future_map):
-                idx = future_map[future]
-                try:
-                    enriched_results[idx] = future.result()
-                except Exception as e:
-                    enriched_results[idx] = {"Website_Status": f"Error: {e}", "Verified_Sources": ""}
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                future_map = {executor.submit(enrich_single_row, payload): idx for idx, payload in tasks}
 
-                completed += 1
-                if completed % 5 == 0 or completed == total:
-                    progress_bar.progress(completed / total)
-                    status_text.markdown(f"**Deep Research Progress:** `{completed} / {total}` businesses verified & enriched...")
+                for future in as_completed(future_map):
+                    idx = future_map[future]
+                    try:
+                        enriched_results[idx] = future.result()
+                    except Exception as e:
+                        enriched_results[idx] = {"Website_Status": f"Error: {e}", "Verified_Sources": ""}
 
-                # Live preview every 25 rows
-                if completed % 25 == 0 or completed == total:
-                    preview_enrich_df = pd.DataFrame.from_dict(enriched_results, orient="index")
-                    merged_preview = target_df.loc[preview_enrich_df.index].join(preview_enrich_df)
-                    table_placeholder.dataframe(merged_preview.tail(25), use_container_width=True)
+                    completed += 1
+                    if completed % 5 == 0 or completed == total_tasks:
+                        progress_bar.progress(completed / total_tasks)
+                        status_text.markdown(f"**Deep Research Progress:** `{completed:,} / {total_tasks:,}` businesses verified...")
 
-        # Merge enriched columns back onto the original CSV
-        final_enrich_df = pd.DataFrame.from_dict(enriched_results, orient="index").sort_index()
-        final_df = target_df.join(final_enrich_df)
-        st.session_state["enriched_csv_df"] = final_df
-        status_text.success(f"✅ Completed Deep Verification & Enrichment for **{total:,} rows**!")
+                    # Save live checkpoint every 25 rows
+                    if completed % 25 == 0 or completed == total_tasks:
+                        partial_enrich = pd.DataFrame.from_dict(enriched_results, orient="index")
+                        # Drop overlapping enrichment columns before joining
+                        base_clean = work_df.drop(columns=[c for c in partial_enrich.columns if c in work_df.columns], errors="ignore")
+                        merged_live = base_clean.join(partial_enrich)
+                        st.session_state["enriched_csv_df"] = merged_live
 
-    # --- DISPLAY RESULTS & DOWNLOAD ---
+                        table_placeholder.dataframe(merged_live.loc[partial_enrich.index].tail(20), use_container_width=True)
+                        checkpoint_box.download_button(
+                            label=f"💾 Download Checkpoint ({completed:,} / {total_tasks:,} Verified)",
+                            data=merged_live.to_csv(index=False).encode("utf-8"),
+                            file_name="checkpoint_verified_businesses.csv",
+                            mime="text/csv",
+                            key=f"ckpt_{completed}",
+                        )
+
+            status_text.success(f"✅ Completed Deep Verification for **{total_tasks:,}** rows!")
+
+    # --- FINAL RESULTS DASHBOARD & EXPORT ---
     if "enriched_csv_df" in st.session_state:
         res_df = st.session_state["enriched_csv_df"]
 
         st.divider()
-        m1, m2, m3, m4, m5 = st.columns(5)
-        m1.metric("Total Processed", f"{len(res_df):,}")
-        m2.metric("Live Websites", f"{(res_df['Website_Status'] == 'Verified Live Website').sum():,}")
-        m3.metric("No Website Flagged", f"{(res_df['Website_Status'] == 'No Website Found').sum():,}")
-        has_any_social = (
-            (res_df["Company_Facebook"].astype(str).str.len() > 5)
-            | (res_df["Company_Instagram"].astype(str).str.len() > 5)
-            | (res_df["Company_LinkedIn"].astype(str).str.len() > 5)
-            | (res_df["Owner_LinkedIn"].astype(str).str.len() > 5)
-        ).sum()
-        m4.metric("With Socials (1+)", f"{has_any_social:,}")
-        m5.metric("Owners Found", f"{(res_df['Owner_Name'].astype(str).str.len() > 1).sum():,}")
+        m1, m2, m3, m4, m5, m6 = st.columns(6)
+        m1.metric("Unique Processed", f"{len(res_df):,}")
+        m2.metric("🔥 Tier 1 (No Web + Social)", f"{res_df['Lead_Priority'].astype(str).str.contains('Tier 1').sum():,}")
+        m3.metric("⭐ Tier 2 (Owner Verified)", f"{res_df['Lead_Priority'].astype(str).str.contains('Tier 2').sum():,}")
+        m4.metric("Valid MX Emails", f"{res_df['Email_MX_Status'].astype(str).str.contains('Valid MX').sum():,}")
+        m5.metric("High Confidence Matches", f"{(res_df['Match_Confidence'] == 'High').sum():,}")
+        m6.metric("No Website Flagged", f"{(res_df['Website_Status'] == 'No Website Found').sum():,}")
 
-        # Filter tabs for quick inspection
-        tab_all, tab_no_web, tab_owners = st.tabs([
+        tab_all, tab_t1, tab_t2, tab_mx = st.tabs([
             "📊 All Enriched Data",
-            "🚫 No Website (Socials Enriched)",
-            "👤 Business Owners & Direct Contacts",
+            "🔥 Tier 1: No Website + Active Socials",
+            "⭐ Tier 2: Owners & Direct Contacts",
+            "📧 Validated MX Emails Only",
         ])
 
         with tab_all:
             st.dataframe(res_df, use_container_width=True)
 
-        with tab_no_web:
-            no_web_df = res_df[res_df["Website_Status"] == "No Website Found"]
-            st.dataframe(no_web_df, use_container_width=True)
-
-        with tab_owners:
-            owners_df = res_df[res_df["Owner_Name"].astype(str).str.len() > 1]
-            st.dataframe(owners_df, use_container_width=True)
-
-        csv_bytes = res_df.to_csv(index=False).encode("utf-8")
-        st.download_button(
-            label="⬇️ Download Full Enriched & Verified CSV",
-            data=csv_bytes,
-            file_name="verified_enriched_businesses.csv",
-            mime="text/csv",
-            type="primary",
-            use_container_width=True,
-        )
+        with tab_t1:
