@@ -266,3 +266,241 @@ def verify_and_crawl_site(url: str) -> dict:
         res["status"] = "No Website (Unreachable)"
 
     return res
+
+def discover_missing_website(biz_name: str, location: str, industry: str) -> str:
+    query = f'"{biz_name}" {location} {industry}'.strip()
+    results = ddg_search(query, max_results=5)
+    for r in results:
+        href = r.get("href", "")
+        low = href.lower()
+        if any(d in low for d in JUNK_DOMAINS) or any(s in low for s in ["facebook.com", "instagram.com", "linkedin.com"]):
+            continue
+        parsed = urlparse(href)
+        if parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}"
+    return ""
+
+
+def enrich_single_row(row_data: dict) -> dict:
+    """Runs full verification, confidence scoring, MX check, social hunt, owner research & tiering."""
+    biz = clean_val(row_data.get("business"))
+    loc = clean_val(row_data.get("location"))
+    ind = clean_val(row_data.get("industry"))
+    raw_web = clean_url(row_data.get("website"))
+    phone = clean_val(row_data.get("phone"))
+    email = clean_val(row_data.get("email"))
+    owner_name = clean_val(row_data.get("owner"))
+
+    socials = {
+        "facebook": clean_url(row_data.get("facebook")),
+        "instagram": clean_url(row_data.get("instagram")),
+        "linkedin_company": clean_url(row_data.get("linkedin")),
+        "linkedin_personal": "",
+    }
+
+    verified_sources = list()
+    confidence_levels = list()
+    activity_statuses = list()
+
+    if not biz:
+        return {
+            "Lead_Priority": "Unverified",
+            "Match_Confidence": "Low",
+            "Website_Status": "Skipped (Missing Name)",
+            "Verified_Website": "No Website",
+            "Verified_Phone": phone,
+            "Verified_Email": email,
+            "Email_MX_Status": verify_email_mx(email),
+            "Company_Facebook": socials["facebook"],
+            "Company_Instagram": socials["instagram"],
+            "Company_LinkedIn": socials["linkedin_company"],
+            "Social_Activity": "Unknown",
+            "Owner_Name": owner_name,
+            "Owner_Role": "",
+            "Owner_LinkedIn": "",
+            "Owner_Instagram": "",
+            "Owner_Facebook": "",
+            "Owner_Direct_Contact": "",
+            "Verified_Sources": "",
+        }
+
+    # --- STEP 1: WEBSITE VERIFICATION & DEEP CRAWL ---
+    web_audit = verify_and_crawl_site(raw_web)
+
+    if web_audit["status"] != "Verified Live":
+        discovered_url = discover_missing_website(biz, loc, ind)
+        if discovered_url:
+            web_audit = verify_and_crawl_site(discovered_url)
+
+    root_dom = ""
+    if web_audit["status"] == "Verified Live":
+        final_website = web_audit["live_url"]
+        root_dom = get_root_domain(final_website)
+        website_status = "Verified Live Website"
+        verified_sources.append(f"Website: {final_website}")
+        confidence_levels.append("High")
+
+        for k, v in web_audit["socials"].items():
+            if not socials.get(k) and v:
+                socials[k] = v
+                verified_sources.append(f"{k} (from site)")
+                activity_statuses.append("Linked on Official Site")
+
+        if not phone and web_audit["phones"]:
+            phone = web_audit["phones"].__getitem__(0)
+            verified_sources.append(f"Phone: {final_website}")
+        if not email and web_audit["emails"]:
+            email = web_audit["emails"].__getitem__(0)
+            verified_sources.append(f"Email: {final_website}")
+    else:
+        final_website = "No Website"
+        website_status = "No Website Found"
+
+    # --- STEP 2: DEEP SOCIAL HUNT WITH CONFIDENCE SCORING ---
+    context_str = f'"{biz}" {loc}'.strip()
+    social_queries = [
+        ("facebook", f"{context_str} site:facebook.com"),
+        ("instagram", f"{context_str} site:instagram.com"),
+        ("linkedin_company", f"{context_str} site:https://linkedin.com"),
+    ]
+
+    for platform, query in social_queries:
+        if not is_valid_social(socials.get(platform, ""), platform):
+            results = ddg_search(query, max_results=4)
+            for r in results:
+                href = clean_url(r.get("href", ""))
+                title = r.get("title", "")
+                body = r.get("body", "")
+                if is_valid_social(href, platform):
+                    conf, act = score_match_confidence(biz, loc, phone, root_dom, title, body)
+                    if conf == "Low" and loc:
+                        continue
+                    socials[platform] = href
+                    confidence_levels.append(conf)
+                    activity_statuses.append(act)
+                    verified_sources.append(f"{platform} [{conf}]: {href}")
+
+                    if not phone:
+                        pm = PHONE_REGEX.search(body)
+                        if pm:
+                            phone = pm.group(0)
+                            verified_sources.append(f"Phone via {href}")
+                    if not email:
+                        em = EMAIL_REGEX.search(body)
+                        if em:
+                            email = em.group(0)
+                            verified_sources.append(f"Email via {href}")
+                    break
+
+    # Fallback broad query if still zero socials found
+    found_company_socials = sum(
+        1 for k in ["facebook", "instagram", "linkedin_company"] if is_valid_social(socials.get(k, ""), k)
+    )
+    if found_company_socials == 0:
+        broad_results = ddg_search(f'"{biz}" {loc} (facebook OR instagram OR linkedin)', max_results=5)
+        for r in broad_results:
+            href = clean_url(r.get("href", ""))
+            conf, act = score_match_confidence(biz, loc, phone, root_dom, r.get("title", ""), r.get("body", ""))
+            for k in ["facebook", "instagram", "linkedin_company"]:
+                if not socials.get(k) and is_valid_social(href, k):
+                    socials[k] = href
+                    confidence_levels.append(conf)
+                    activity_statuses.append(act)
+                    verified_sources.append(f"{k} [{conf}]: {href}")
+
+    # --- STEP 3: BUSINESS OWNER / DECISION-MAKER DEEP RESEARCH ---
+    owner_role = ""
+    owner_linkedin = socials.get("linkedin_personal", "")
+    owner_insta = ""
+    owner_fb = ""
+    owner_direct_contact = ""
+
+    owner_query = f'"{biz}" {loc} (Owner OR Founder OR CEO OR President OR Principal) site:https://linkedin.com'
+    owner_hits = ddg_search(owner_query, max_results=4)
+    for r in owner_hits:
+        href = clean_url(r.get("href", ""))
+        title = r.get("title", "")
+        body = r.get("body", "")
+        if is_valid_social(href, "linkedin_personal"):
+            conf, _ = score_match_confidence(biz, loc, phone, root_dom, title, body)
+            if conf == "Low" and loc:
+                continue
+            owner_linkedin = href
+            parts = [p.strip() for p in title.split("-")]
+            if not owner_name and parts:
+                owner_name = parts.__getitem__(0).split("|").__getitem__(0).strip()
+            if len(parts) > 1:
+                owner_role = parts.__getitem__(1).split("|").__getitem__(0).strip()
+            confidence_levels.append(conf)
+            verified_sources.append(f"Owner LinkedIn [{conf}]: {owner_linkedin}")
+            break
+
+    if owner_name:
+        for p_key, dom, pat_key in [
+            ("ig", "instagram.com", "instagram"),
+            ("fb", "facebook.com", "facebook"),
+        ]:
+            p_hits = ddg_search(f'"{owner_name}" "{biz}" site:{dom}', max_results=2)
+            for r in p_hits:
+                href = clean_url(r.get("href", ""))
+                if is_valid_social(href, pat_key):
+                    if p_key == "ig":
+                        owner_insta = href
+                        verified_sources.append(f"Owner IG: {owner_insta}")
+                    else:
+                        owner_fb = href
+                        verified_sources.append(f"Owner FB: {owner_fb}")
+                    break
+
+        contact_hits = ddg_search(f'"{owner_name}" "{biz}" (phone OR email OR contact OR "@")', max_results=3)
+        for r in contact_hits:
+            snippet = r.get("body", "")
+            src_url = r.get("href", "")
+            pm = PHONE_REGEX.search(snippet)
+            em = EMAIL_REGEX.search(snippet)
+            if pm and pm.group(0) != phone:
+                owner_direct_contact = pm.group(0)
+                verified_sources.append(f"Owner Phone: {src_url}")
+                break
+            if em and em.group(0) != email:
+                owner_direct_contact = em.group(0)
+                verified_sources.append(f"Owner Email: {src_url}")
+                break
+
+    # --- STEP 4: PHONE FALLBACK & MX EMAIL VERIFICATION ---
+    if not phone:
+        dir_hits = ddg_search(f'"{biz}" {loc} phone number', max_results=3)
+        for r in dir_hits:
+            pm = PHONE_REGEX.search(r.get("body", ""))
+            if pm:
+                phone = pm.group(0)
+                verified_sources.append(f"Phone Source: {r.get('href', '')}")
+                break
+
+    mx_status = verify_email_mx(email)
+
+    # --- STEP 5: OVERALL CONFIDENCE, ACTIVITY & OUTREACH TIER TAGGING ---
+    if "High" in confidence_levels:
+        overall_conf = "High"
+    elif "Medium" in confidence_levels:
+        overall_conf = "Medium"
+    else:
+        overall_conf = "Low"
+
+    overall_activity = (
+        "Active Social"
+        if any("Active" in a or "Official" in a for a in activity_statuses)
+        else "Unverified / Check Manually"
+    )
+
+    has_social = any([socials["facebook"], socials["instagram"], socials["linkedin_company"], owner_linkedin])
+    has_owner = bool(owner_name or owner_linkedin)
+
+    if website_status == "No Website Found" and has_social and (phone or owner_direct_contact):
+        lead_tier = "🔥 Tier 1: Hot Pitch (No Website + Socials)"
+    elif has_owner and (owner_direct_contact or phone or "Valid MX" in mx_status):
+        lead_tier = "⭐ Tier 2: Decision-Maker Verified"
+    elif has_social and (phone or "Valid MX" in mx_status):
+        lead_tier = "📋 Tier 3: Company Verified"
+    else:
+
