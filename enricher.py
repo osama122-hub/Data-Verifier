@@ -249,3 +249,20 @@ def verify_and_crawl_site(url: str) -> dict:
         for key, pattern in SOCIAL_PATTERNS.items():
             for match in pattern.findall(search_blob):
                 cleaned = clean_url(match)
+                if is_valid_social(cleaned, key):
+                    res["socials"][key] = cleaned
+                    break
+
+        visible_text = BeautifulSoup(combined_html, "html.parser").get_text(" ", strip=True)
+        phones = list(dict.fromkeys(PHONE_REGEX.findall(visible_text)))
+        emails = [
+            e for e in dict.fromkeys(EMAIL_REGEX.findall(visible_text))
+            if not any(x in e.lower() for x in ["example.com", "sentry.io", "wixpress.com", ".png", ".jpg"])
+        ]
+        res["phones"] = phones[:2]
+        res["emails"] = emails[:2]
+
+    except Exception:
+        res["status"] = "No Website (Unreachable)"
+
+    return res
