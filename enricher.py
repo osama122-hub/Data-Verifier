@@ -503,4 +503,25 @@ def enrich_single_row(row_data: dict) -> dict:
     elif has_social and (phone or "Valid MX" in mx_status):
         lead_tier = "📋 Tier 3: Company Verified"
     else:
+        lead_tier = "⚠️ Tier 4: Needs Manual Review"
 
+    return {
+        "Lead_Priority": lead_tier,
+        "Match_Confidence": overall_conf,
+        "Website_Status": website_status,
+        "Verified_Website": final_website,
+        "Verified_Phone": phone,
+        "Verified_Email": email,
+        "Email_MX_Status": mx_status,
+        "Company_Facebook": socials["facebook"],
+        "Company_Instagram": socials["instagram"],
+        "Company_LinkedIn": socials["linkedin_company"],
+        "Social_Activity": overall_activity,
+        "Owner_Name": owner_name,
+        "Owner_Role": owner_role,
+        "Owner_LinkedIn": owner_linkedin,
+        "Owner_Instagram": owner_insta,
+        "Owner_Facebook": owner_fb,
+        "Owner_Direct_Contact": owner_direct_contact,
+        "Verified_Sources": " | ".join(dict.fromkeys(verified_sources)) if verified_sources else "Original CSV Only",
+    }
